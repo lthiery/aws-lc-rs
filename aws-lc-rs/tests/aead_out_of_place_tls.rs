@@ -220,3 +220,134 @@ fn wrong_buffer_lengths_are_refused() {
         );
     }
 }
+
+/// Seals `plaintext` with the TLS sealing key, returning the ciphertext and the tag.
+fn seal_record(
+    alg: &'static Algorithm,
+    protocol: TlsProtocolId,
+    counter: u32,
+    aad: [u8; 5],
+    plaintext: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut ciphertext = plaintext.to_vec();
+    let tag = sealing_key(alg, protocol)
+        .seal_in_place_separate_tag(nonce(counter), Aad::from(aad), &mut ciphertext)
+        .unwrap();
+    (ciphertext, tag.as_ref().to_vec())
+}
+
+#[test]
+fn opening_out_of_place_matches_in_place() {
+    for (alg, protocol) in MATRIX {
+        for len in [0usize, 1, 17, 1024, 16384, 16385] {
+            let plaintext = pattern(len);
+            let aad = [0x17u8, 0x03, 0x03, 0x40, 0x11];
+            let (ciphertext, tag) = seal_record(alg, protocol, 1, aad, &plaintext);
+
+            let mut in_place = ciphertext.clone();
+            in_place.extend_from_slice(&tag);
+            let expected = opening_key(alg, protocol)
+                .open_in_place(nonce(1), Aad::from(aad), &mut in_place)
+                .unwrap()
+                .to_vec();
+
+            let mut out = vec![UNWRITTEN; len];
+            opening_key(alg, protocol)
+                .open_separate_gather(nonce(1), Aad::from(aad), &ciphertext, &tag, &mut out)
+                .unwrap();
+
+            assert_eq!(out, expected, "plaintext differs at len={len}");
+            assert_eq!(out, plaintext, "plaintext is wrong at len={len}");
+            let (resealed, _) = seal_record(alg, protocol, 1, aad, &plaintext);
+            assert_eq!(ciphertext, resealed, "ciphertext was mutated at len={len}");
+        }
+    }
+}
+
+#[test]
+fn a_record_sealed_out_of_place_opens_out_of_place() {
+    for (alg, protocol) in MATRIX {
+        let plaintext = pattern(4096);
+        let aad = [0x17u8, 0x03, 0x03, 0x10, 0x11];
+        let extra_in = [23u8];
+
+        let mut ciphertext = vec![UNWRITTEN; plaintext.len()];
+        let mut extra_and_tag = vec![UNWRITTEN; extra_in.len() + alg.tag_len()];
+        sealing_key(alg, protocol)
+            .seal_out_of_place_scatter(
+                nonce(3),
+                Aad::from(aad),
+                &plaintext,
+                &mut ciphertext,
+                &extra_in,
+                &mut extra_and_tag,
+            )
+            .unwrap();
+
+        // TLS 1.3's inner content type is the last byte of the plaintext on the way
+        // back: the ciphertext of `extra_in` joins the record's ciphertext.
+        let mut sealed = ciphertext;
+        sealed.extend_from_slice(&extra_and_tag[..extra_in.len()]);
+        let tag = &extra_and_tag[extra_in.len()..];
+
+        let mut out = vec![UNWRITTEN; sealed.len()];
+        opening_key(alg, protocol)
+            .open_separate_gather(nonce(3), Aad::from(aad), &sealed, tag, &mut out)
+            .unwrap();
+
+        assert_eq!(&out[..plaintext.len()], &plaintext[..]);
+        assert_eq!(out[plaintext.len()], 23);
+    }
+}
+
+#[test]
+fn opening_out_of_place_refuses_a_bad_tag_and_scrubs_the_output() {
+    for (alg, protocol) in MATRIX {
+        let plaintext = pattern(256);
+        let aad = [0x17u8, 0x03, 0x03, 0x01, 0x10];
+        let (ciphertext, mut tag) = seal_record(alg, protocol, 7, aad, &plaintext);
+        tag[0] ^= 1;
+
+        let mut out = vec![UNWRITTEN; plaintext.len()];
+        assert!(
+            opening_key(alg, protocol)
+                .open_separate_gather(nonce(7), Aad::from(aad), &ciphertext, &tag, &mut out)
+                .is_err(),
+            "a tampered tag must be refused"
+        );
+        // EVP_AEAD_CTX_open_gather clears the output on failure, so a caller ignoring
+        // the error cannot use unauthenticated plaintext.
+        assert!(
+            out.iter().all(|&b| b == 0),
+            "a refused open must scrub the output buffer"
+        );
+
+        // The wrong nonce is a wrong record too.
+        tag[0] ^= 1;
+        assert!(opening_key(alg, protocol)
+            .open_separate_gather(nonce(8), Aad::from(aad), &ciphertext, &tag, &mut out)
+            .is_err());
+    }
+}
+
+#[test]
+fn opening_out_of_place_refuses_wrong_buffer_lengths() {
+    let alg = &AES_128_GCM;
+    let plaintext = pattern(64);
+    let aad = [0x17u8, 0x03, 0x03, 0x00, 0x50];
+    let (ciphertext, tag) = seal_record(alg, TlsProtocolId::TLS13, 1, aad, &plaintext);
+
+    for out_len in [63usize, 65] {
+        let mut out = vec![UNWRITTEN; out_len];
+        assert!(
+            opening_key(alg, TlsProtocolId::TLS13)
+                .open_separate_gather(nonce(1), Aad::from(aad), &ciphertext, &tag, &mut out)
+                .is_err(),
+            "a {out_len}-byte buffer for a 64-byte ciphertext should be refused"
+        );
+        assert!(
+            out.iter().all(|&b| b == UNWRITTEN),
+            "a length mismatch is refused before the AEAD runs"
+        );
+    }
+}

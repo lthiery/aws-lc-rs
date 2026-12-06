@@ -145,7 +145,7 @@ impl UnboundKey {
             let aead_ctx = self.ctx.as_ref();
             let nonce = nonce.as_ref();
 
-            if 1 != EVP_AEAD_CTX_open_gather(
+            if 1 != indicator_check!(EVP_AEAD_CTX_open_gather(
                 aead_ctx.as_const_ptr(),
                 out_plaintext,
                 nonce.as_ptr(),
@@ -156,7 +156,7 @@ impl UnboundKey {
                 in_tag.len(),
                 aad.as_ptr(),
                 aad.len(),
-            ) {
+            )) {
                 return Err(Unspecified);
             }
             Ok(())

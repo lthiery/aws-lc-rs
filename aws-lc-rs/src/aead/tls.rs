@@ -308,6 +308,41 @@ impl TlsRecordOpeningKey {
             .open_within(nonce, aad.as_ref(), in_out, ciphertext_and_tag)
     }
 
+    /// Authenticates and decrypts ("opens") a record into another provided slice,
+    /// leaving the record as it is.
+    ///
+    /// `aad` is the additional authenticated data (AAD), if any.
+    ///
+    /// On input, `in_ciphertext` must be the ciphertext. The tag must be provided in
+    /// `in_tag`.
+    ///
+    /// The `out_plaintext` length must match the provided `in_ciphertext`.
+    ///
+    /// This is the same operation as [`Self::open_in_place`], which AWS-LC carries out
+    /// with the input and output being the same buffer: a caller that wants the
+    /// plaintext somewhere other than where the record arrived is spared a copy.
+    ///
+    /// # Errors
+    /// `error::Unspecified` when ciphertext is invalid, or when the lengths of
+    /// `in_ciphertext` and `out_plaintext` differ. In this case, `out_plaintext` may
+    /// have been overwritten in an unspecified way.
+    #[inline]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn open_separate_gather<A>(
+        &self,
+        nonce: Nonce,
+        aad: Aad<A>,
+        in_ciphertext: &[u8],
+        in_tag: &[u8],
+        out_plaintext: &mut [u8],
+    ) -> Result<(), Unspecified>
+    where
+        A: AsRef<[u8]>,
+    {
+        self.key
+            .open_separate_gather(&nonce, aad.as_ref(), in_ciphertext, in_tag, out_plaintext)
+    }
+
     /// The key's AEAD algorithm.
     #[inline]
     #[must_use]
